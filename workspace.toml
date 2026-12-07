@@ -1,0 +1,28 @@
+# Every repository that makes up the workspace. `ws sync` clones, fast-forwards
+# and installs them; see README.md.
+#
+# [repo.<name>]
+#   remote   clone URL; omit for a local-only repo (ws cannot clone it)
+#   path     checkout path, relative to root (default: <name>)
+#   install  shell command run in the checkout after clone or update; must be idempotent
+#   links    symlinks to create: { src = "<path in repo>", dest = "<absolute path>" }
+
+root = "~/projects"
+
+[repo.workspace]
+install = "./install.sh"
+
+[repo.hive]
+remote = "git@github.com:ooshka/hive.git"
+install = "./install.sh"
+
+[repo.agent-skills]
+remote = "git@github.com:ooshka/codex-skills.git"
+install = "./install.sh"
+
+[repo.nvim-config]
+remote = "git@github.com:ooshka/nvim-config.git"
+install = "./install.sh"
+
+[repo.tooling]
+install = "make install"

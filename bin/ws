@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""ws: clone, update and install every repository listed in workspace.toml.
+
+Every install is a working git checkout, so ws never discards or hides local
+work: it does not switch branches, stash, reset or merge. A repository is
+fast-forwarded only when its worktree is clean and its current branch tracks an
+upstream it can fast-forward to; anything else is reported and left alone.
+"""
+import argparse
+import os
+import subprocess
+import sys
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+WORKSPACE = Path(__file__).resolve().parent.parent
+MANIFEST = Path(os.environ.get("WS_MANIFEST", WORKSPACE / "workspace.toml"))
+FETCH_WORKERS = 8
+
+USE_COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+
+def color(code, text):
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def green(t):
+    return color("32", t)
+
+
+def yellow(t):
+    return color("33", t)
+
+
+def red(t):
+    return color("31", t)
+
+
+def dim(t):
+    return color("2", t)
+
+
+@dataclass
+class Link:
+    src: Path
+    dest: Path
+
+
+@dataclass
+class Repo:
+    name: str
+    path: Path
+    remote: str | None
+    install: str | None
+    links: list[Link] = field(default_factory=list)
+
+    @property
+    def present(self):
+        return (self.path / ".git").exists()
+
+
+def expand(p, base=None):
+    path = Path(os.path.expandvars(os.path.expanduser(p)))
+    return path if path.is_absolute() or base is None else base / path
+
+
+def load_manifest():
+    data = tomllib.loads(MANIFEST.read_text())
+    root = expand(data.get("root", "~/projects"))
+    repos = []
+    for name, spec in data.get("repo", {}).items():
+        path = expand(spec.get("path", name), root)
+        links = [Link(expand(l["src"], path), expand(l["dest"])) for l in spec.get("links", [])]
+        repos.append(Repo(name, path, spec.get("remote"), spec.get("install"), links))
+    return repos
+
+
+def select(repos, names):
+    if not names:
+        return repos
+    by_name = {r.name: r for r in repos}
+    unknown = [n for n in names if n not in by_name]
+    if unknown:
+        sys.exit(f"not in {MANIFEST.name}: {', '.join(unknown)}")
+    return [by_name[n] for n in names]
+
+
+def git(repo, *args, check=False):
+    return subprocess.run(
+        ["git", "-C", str(repo.path), *args], capture_output=True, text=True, check=check
+    )
+
+
+def head(repo):
+    r = git(repo, "rev-parse", "HEAD")
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def branch(repo):
+    r = git(repo, "symbolic-ref", "--short", "-q", "HEAD")
+    return r.stdout.strip() or None
+
+
+def upstream(repo):
+    r = git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def dirty(repo):
+    return bool(git(repo, "status", "--porcelain").stdout.strip())
+
+
+def ahead_behind(repo):
+    r = git(repo, "rev-list", "--left-right", "--count", "HEAD...@{u}")
+    if r.returncode != 0:
+        return None
+    ahead, behind = r.stdout.split()
+    return int(ahead), int(behind)
+
+
+@dataclass
+class SyncResult:
+    repo: Repo
+    state: str
+    detail: str = ""
+    changed: bool = False
+
+
+def sync_one(repo):
+    """Clone or fetch-and-fast-forward one repository. Safe to run in parallel."""
+    if not repo.present:
+        if not repo.remote:
+            return SyncResult(repo, "missing", "no remote in manifest; cannot clone")
+        if repo.path.exists() and any(repo.path.iterdir()):
+            return SyncResult(repo, "error", f"{repo.path} exists and is not a git checkout")
+        repo.path.parent.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["git", "clone", repo.remote, str(repo.path)], capture_output=True, text=True)
+        if r.returncode != 0:
+            return SyncResult(repo, "error", r.stderr.strip().splitlines()[-1])
+        return SyncResult(repo, "cloned", changed=True)
+
+    if not repo.remote:
+        return SyncResult(repo, "local", "no remote")
+    r = git(repo, "fetch", "--prune", "--quiet")
+    if r.returncode != 0:
+        return SyncResult(repo, "error", "fetch failed: " + r.stderr.strip().splitlines()[-1])
+    b = branch(repo)
+    if b is None:
+        return SyncResult(repo, "skipped", "detached HEAD")
+    if upstream(repo) is None:
+        return SyncResult(repo, "skipped", f"{b} has no upstream")
+    ab = ahead_behind(repo)
+    if ab is None or ab[1] == 0:
+        return SyncResult(repo, "current", f"{b}, {ab[0]} ahead" if ab and ab[0] else b)
+    ahead, behind = ab
+    if ahead:
+        return SyncResult(repo, "skipped", f"{b} diverged: {ahead} ahead, {behind} behind")
+    if dirty(repo):
+        return SyncResult(repo, "skipped", f"{b} is {behind} behind but has local changes")
+    before = head(repo)
+    r = git(repo, "merge", "--ff-only", "--quiet", "@{u}")
+    if r.returncode != 0:
+        return SyncResult(repo, "error", "fast-forward failed: " + r.stderr.strip().splitlines()[-1])
+    return SyncResult(repo, "updated", f"{b} +{behind}", changed=head(repo) != before)
+
+
+def ensure_links(repo):
+    """Create the repo's symlinks. A real file or directory at a destination is never replaced."""
+    problems = []
+    for link in repo.links:
+        if not link.src.exists():
+            problems.append(f"link source missing: {link.src}")
+            continue
+        if link.dest.is_symlink():
+            if link.dest.resolve() == link.src.resolve():
+                continue
+            link.dest.unlink()
+        elif link.dest.exists():
+            problems.append(f"{link.dest} exists and is not a symlink; left untouched")
+            continue
+        link.dest.parent.mkdir(parents=True, exist_ok=True)
+        link.dest.symlink_to(link.src)
+        print(f"    {dim('link')} {link.dest} -> {link.src}")
+    return problems
+
+
+def install_one(repo):
+    """Run the repo's links and install command. Returns True on success."""
+    if not repo.present:
+        return True
+    ok = True
+    for p in ensure_links(repo):
+        print(f"    {yellow('!')} {p}")
+        ok = False
+    if repo.install:
+        print(f"    {dim('$')} {repo.install}")
+        r = subprocess.run(repo.install, shell=True, cwd=repo.path, capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"    {red('install failed')} (exit {r.returncode})")
+            for line in (r.stdout + r.stderr).strip().splitlines()[-15:]:
+                print(f"      {line}")
+            ok = False
+    return ok
+
+
+STATE_STYLE = {
+    "cloned": green,
+    "updated": green,
+    "current": dim,
+    "local": dim,
+    "skipped": yellow,
+    "missing": yellow,
+    "error": red,
+}
+
+
+def cmd_sync(repos, a):
+    width = max(len(r.name) for r in repos)
+    with ThreadPoolExecutor(FETCH_WORKERS) as pool:
+        results = list(pool.map(sync_one, repos))
+    failed = False
+    for res in results:
+        style = STATE_STYLE[res.state]
+        print(f"{res.repo.name:<{width}}  {style(f'{res.state:<8}')} {res.detail}")
+        failed |= res.state == "error"
+        needs_install = a.install or res.changed or (res.repo.present and not all(
+            l.dest.is_symlink() and l.dest.resolve() == l.src.resolve() for l in res.repo.links
+        ))
+        if a.no_install or not needs_install or not res.repo.present:
+            continue
+        failed |= not install_one(res.repo)
+    return 1 if failed else 0
+
+
+def cmd_install(repos, a):
+    failed = False
+    for repo in repos:
+        if not repo.present:
+            print(f"{repo.name}  {yellow('not cloned')}")
+            continue
+        print(repo.name)
+        failed |= not install_one(repo)
+    return 1 if failed else 0
+
+
+def cmd_status(repos, a):
+    width = max(len(r.name) for r in repos)
+    for repo in repos:
+        if not repo.present:
+            print(f"{repo.name:<{width}}  {yellow('not cloned')}" + ("" if repo.remote else dim("  (no remote)")))
+            continue
+        b = branch(repo) or "detached"
+        parts = [b]
+        ab = ahead_behind(repo)
+        if ab:
+            if ab[0]:
+                parts.append(f"{ab[0]} ahead")
+            if ab[1]:
+                parts.append(yellow(f"{ab[1]} behind"))
+        elif repo.remote:
+            parts.append(dim("no upstream"))
+        if dirty(repo):
+            parts.append(yellow("dirty"))
+        if not repo.remote:
+            parts.append(dim("no remote"))
+        print(f"{repo.name:<{width}}  " + ", ".join(parts))
+    print(dim("(ahead/behind as of the last fetch; run ws sync to refresh)"))
+    return 0
+
+
+def cmd_list(repos, a):
+    for repo in repos:
+        print(f"{repo.name}\t{repo.path}\t{repo.remote or '-'}")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="ws", description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("sync", help="clone missing repos, fast-forward clean ones, install what changed")
+    s.add_argument("names", nargs="*")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--install", action="store_true", help="run every install, changed or not")
+    g.add_argument("--no-install", action="store_true", help="only clone and fast-forward")
+    s.set_defaults(fn=cmd_sync)
+
+    s = sub.add_parser("install", help="create links and run install commands")
+    s.add_argument("names", nargs="*")
+    s.set_defaults(fn=cmd_install)
+
+    s = sub.add_parser("status", help="branch, ahead/behind and dirty state of each repo")
+    s.add_argument("names", nargs="*")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("list", help="name, path and remote of each repo")
+    s.add_argument("names", nargs="*")
+    s.set_defaults(fn=cmd_list)
+
+    a = p.parse_args()
+    sys.exit(a.fn(select(load_manifest(), a.names), a))
+
+
+if __name__ == "__main__":
+    main()
