@@ -10,6 +10,7 @@
 root = "~/projects"
 
 [repo.workspace]
+remote = "git@github.com:ooshka/workspace.git"
 install = "./install.sh"
 
 [repo.hive]
@@ -25,4 +26,5 @@ remote = "git@github.com:ooshka/nvim-config.git"
 install = "./install.sh"
 
 [repo.tooling]
+remote = "git@github.com:ooshka/tooling.git"
 install = "make install"
