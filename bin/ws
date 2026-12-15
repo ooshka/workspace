@@ -202,6 +202,8 @@ def install_one(repo):
             for line in (r.stdout + r.stderr).strip().splitlines()[-15:]:
                 print(f"      {line}")
             ok = False
+        else:
+            print(f"    {green('installed')}")
     return ok
 
 
